@@ -80,7 +80,8 @@ int on_sys_enter(void *ctx)
 
 	/* Save the entry time for this thread. */
 	time = bpf_ktime_get_ns();
-	success = bpf_map_update_elem(&syscall_start, &pid_tgid, &time, BPF_ANY);
+	success =
+		bpf_map_update_elem(&syscall_start, &pid_tgid, &time, BPF_ANY);
 	if (success < 0) {
 		/* Could not save it (e.g. map full). */
 		s = this_cpu_stats();
@@ -101,6 +102,43 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	 *  - increment the matching duration_hist bucket
 	 *  - increment errors if ctx->ret < 0
 	 */
+
+	__u64 pid_tgid = bpf_get_current_pid_tgid(); /* TGID << 32 | TID */
+	struct syscall_stats *s;
+	__u64 *start;
+	__u64 duration;
+	__u32 bucket;
+
+	/* Ignore other processes. */
+	if (!is_target(pid_tgid))
+		return 0;
+
+	s = this_cpu_stats();
+	if (!s)
+		return 0;
+
+	/* Find the entry time saved by on_sys_enter(). */
+	start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
+	if (!start) {
+		/* Entered before we attached, or the save failed. */
+		s->unmatched_exits++;
+		return 0;
+	}
+
+	/* Read the value before deleting the entry. */
+	duration = bpf_ktime_get_ns() - *start;
+	bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
+	/* Add to the histogram (bounds check for the verifier). */
+	bucket = duration_bucket(duration);
+	if (bucket >= SYSCALL_HIST_BUCKETS)
+		bucket = SYSCALL_HIST_BUCKETS - 1;
+	s->duration_hist[bucket]++;
+
+	/* Negative return value = error (-errno). */
+	if (ctx->ret < 0)
+		s->errors++;
+
 	return 0;
 }
 
